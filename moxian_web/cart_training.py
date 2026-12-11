@@ -129,6 +129,14 @@ def predict_trajectory(model,objective,batch,normalizers=None,*,batch_observatio
     return RolloutTrajectory(pending,batch,weights,controls,commands)
 
 
+def continuous_segments(rows):
+    start=0
+    for end in range(1,len(rows)+1):
+        if end==len(rows) or not 0<rows[end]['timestamp_ms']-rows[end-1]['timestamp_ms']<=250 or rows[end].get('stream_epoch')!=rows[end-1].get('stream_epoch'):
+            yield start,end
+            start=end
+
+
 def windows(sessions,length=16,stride=0):
     if isinstance(stride,bool) or not isinstance(stride,int) or stride<0:
         raise ValueError('窗口步长必须为非负整数；0 表示 length//2')
@@ -137,11 +145,7 @@ def windows(sessions,length=16,stride=0):
     for meta,rows,_ in sessions:
         # Sampling density belongs to training, not the immutable observation
         # cache. Keep warmup and the complete ten-frame future tail in-segment.
-        segments=[];start=0
-        for end in range(1,len(rows)+1):
-            if end==len(rows) or not 0<rows[end]['timestamp_ms']-rows[end-1]['timestamp_ms']<=250 or rows[end].get('stream_epoch')!=rows[end-1].get('stream_epoch'):
-                segments.extend((i,start) for i in range(start,end-length-9,stride));start=end
-        for i,start in segments:
+        for i,start in ((i,start) for start,end in continuous_segments(rows) for i in range(start,end-length-9,stride)):
             indices=list(range(max(start,i-10),i+length+10))
             current=rows[indices[len(indices)-length-10]]
             if current.get('ik_valid') is False:continue

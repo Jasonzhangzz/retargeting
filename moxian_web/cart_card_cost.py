@@ -6,7 +6,7 @@ import numpy as np
 import torch
 TARGET_VERSION = 'card_source_targets_v1'
 
-def attach_card_targets(root, sessions, device, check=lambda:None, progress=None):
+def attach_card_targets(root, sessions, device, check=lambda:None, progress=None, *, semantic_charts=False):
     """A separate, checksummed target cache; existing capture/IK bytes untouched."""
     from .cart_data import file_hash
     from .qnbot_surface import QnbotSurface
@@ -21,7 +21,8 @@ def attach_card_targets(root, sessions, device, check=lambda:None, progress=None
         implementation={n:file_hash(source_root/n) for n in ('moxian_web/cart_card_cost.py','moxian_web/wuji_contact_source.py',
             'moxian_web/qnbot_surface.py','retarget/baseline/card/retarget.py','retarget/baseline/card/geometry.py',
             'retarget/baseline/card/math.py')}
-        fingerprint=digest(dict(version=TARGET_VERSION,inputs=inputs,implementation=implementation))
+        version=TARGET_VERSION+'_chart_v1' if semantic_charts else TARGET_VERSION
+        fingerprint=digest(dict(version=version,inputs=inputs,implementation=implementation))
         path=folder/('card_cost_targets_'+fingerprint[:16]+'.npz')
         if path.exists():
             with np.load(path,allow_pickle=False) as saved: arrays={k:saved[k] for k in saved.files}
@@ -37,6 +38,7 @@ def attach_card_targets(root, sessions, device, check=lambda:None, progress=None
                 directions=(len(rows),5,3,3),anchor_position=(len(rows),16,3),anchor_normal=(len(rows),16,3),
                 force=(len(rows),16),u=(len(rows),16)).items()}
             arrays['mask']=np.zeros((len(rows),16),bool)
+            if semantic_charts:arrays['chart']=np.zeros((len(rows),16,2),np.float32)
             arrays['timestamps']=np.array([r['timestamp_ms'] for r in rows],np.float64)
             owner=SimpleNamespace(extractor=extractor,tensor=lambda a:np.asarray(a))
             # The extractor's source() normally also constructs unused envelope
@@ -65,6 +67,13 @@ def attach_card_targets(root, sessions, device, check=lambda:None, progress=None
                             arrays['anchor_position'][i,k]=(np.asarray(a['position_m'])-sj[0])@adapter.basis
                             arrays['anchor_normal'][i,k]=np.asarray(a['direction'])@adapter.basis
                             arrays['force'][i,k]=a['force'];arrays['u'][i,k]=a['u']
+                            if semantic_charts:
+                                origin,axis,normal,tri=extractor.chart(k,sv,sj)
+                                axes=np.stack((axis,np.cross(normal,axis)),axis=-1)
+                                axes/=np.maximum(np.linalg.norm(axes,axis=0),1e-12)
+                                bounds=(tri.reshape(-1,3)-origin)@axes
+                                uv=(np.asarray(a['position_m'])-origin)@axes
+                                arrays['chart'][i,k]=np.clip((uv-bounds.min(0))/np.maximum(np.ptp(bounds,axis=0),1e-6),0,1)
                     if progress:progress('card_targets',dataset=meta['id'],completed=min(start+64,len(rows)),total=len(rows))
                 if stream.readline():raise ValueError('CARD raw journal has extra frames')
             temp=path.with_suffix('.tmp')

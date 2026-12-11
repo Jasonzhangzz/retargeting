@@ -802,6 +802,26 @@ def handler(runtime):
                 except (ValueError,OSError) as exc:return self.respond(400,{'error':str(exc)})
             if route in ('/api/cart/recordings','/api/cart/models'):
                 return self.respond(200,{'items':runtime.cart.catalog(route.rsplit('/',1)[-1])})
+            if route=='/api/cart/open-loop':
+                from .geort_service import safe_id
+                query=parse_qs(urlparse(self.path).query)
+                try:key=safe_id(query.get('id',[None])[0])
+                except ValueError as exc:return self.respond(400,{'error':str(exc)})
+                label=query.get('report',['latest'])[0];extension=query.get('format',['json'])[0]
+                if label not in ('initial','latest') or extension not in ('json','npz'):
+                    return self.respond(400,{'error':'无效开环报告格式'})
+                path=runtime.cart.root/'models'/key/f'open_loop_{label}.{extension}'
+                try:stream=path.open('rb')
+                except FileNotFoundError:return self.respond(404,{'error':'开环报告尚未生成'})
+                with stream:
+                    self.send_response(200);self.send_header('Cache-Control','no-store')
+                    self.send_header('Content-Type','application/json' if extension=='json' else 'application/octet-stream')
+                    self.send_header('Content-Length',str(os.fstat(stream.fileno()).st_size))
+                    self.send_header('Content-Disposition',f'attachment; filename="open_loop_{label}.{extension}"')
+                    self.end_headers()
+                    import shutil
+                    shutil.copyfileobj(stream,self.wfile,64*1024)
+                return
             if route=='/api/cart/preview':
                 return self.respond(200,runtime.cart.preview_packet())
             if route=='/api/cart/preview/topology':

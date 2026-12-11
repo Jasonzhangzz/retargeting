@@ -10,6 +10,7 @@ POLICY_INPUT = 'future_emf10_pose9_v1'
 POLICY_TRANSITION = 'current_q_plus_normalized_delta_v2'
 ARCHITECTURE = ARCHITECTURES['attention']
 LOOKAHEAD = 10
+CART_MIN_TRAIN_WINDOWS = 16
 FINGERS = ('thumb', 'index', 'middle', 'ring', 'pinky')
 
 V9_OBJECTIVE = 'card_raw_neural_self_contact_v4_actuated'

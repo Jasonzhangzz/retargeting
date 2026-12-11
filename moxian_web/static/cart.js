@@ -1,9 +1,31 @@
 /* Arbitrary-motion capture, differentiable training jobs and pure-network inference. */
 (()=>{
  const el=id=>document.getElementById(id);
- let state={},pending=null,refreshing=false,lastRefresh=0,recordings=[];
+ let state={},pending=null,refreshing=false,lastRefresh=0,recordings=[],models=[],shownReport;
  window.cartHullVisible=el('cartShowHull').checked;el('cartError').textContent='';
  const selected=()=>Array.from(el('cartDatasets').selectedOptions).map(o=>o.value);
+ const metric=(value,scale=1,suffix='')=>Number.isFinite(value)?(value*scale).toFixed(1)+suffix:'—';
+ function renderOpenLoop(model){
+  if(model===shownReport)return;
+  shownReport=model;
+  const sections=[];
+  for(const label of ['initial','latest']){
+   const report=model?.open_loop?.[label];if(!report)continue;
+   const m=report.metrics;
+   const block=document.createElement('p');
+   block.textContent=`${label==='initial'?'初始':'最新'}整段开环 · 更新 ${report.update} · ${m.frames} 帧 · 接触召回 ${metric(m.contact_recall,100,'%')} · 持续接触 ${metric(m.sustained_contact_fraction,100,'%')} · 最长掉触 ${metric(m.longest_dropout_ms,.001,' s')} · 最大穿透 ${metric(m.penetration_max_mm,1,' mm')} · 关节加速度 P95 ${metric(m.joint_acceleration_p95_rad_s2,1,' rad/s²')} · `;
+   for(const format of ['json','npz']){
+    const link=document.createElement('a');
+    link.href='/api/cart/open-loop?'+new URLSearchParams({id:model.id,report:label,format});
+    link.textContent=format==='json'?'指标 JSON':'逐帧 NPZ';block.append(link,'　');
+   }
+   sections.push(block);
+  }
+  if(model?.offline_only){
+   const note=document.createElement('p');note.textContent='该模型用于训练回放和离线验证，未替换当前实机模型。';sections.push(note);
+  }
+  el('cartOpenLoop').replaceChildren(...sections);
+ }
  function render(){
   const c=state.cart||{},r=c.recording||{},w=state.wuji2||{};
   const compatible=c.protocol==='cart_diff_ik_v6';
@@ -26,8 +48,17 @@
   for(const id of ['cartPreprocess','cartTrain','cartEvaluate'])el(id).disabled=!!(pending||running||r.active||r.saving||!selected().length);
   const chosen=recordings.filter(item=>selected().includes(item.id));
   const trainCount=chosen.filter(item=>item.split==='train').length,validationCount=chosen.filter(item=>item.split==='validation').length;
-  el('cartTrainingHint').textContent=!chosen.length?'请选择训练会话和独立验证会话；也可先单独准备一段录制。':!trainCount||!validationCount?`已选训练 ${trainCount} 段、验证 ${validationCount} 段。${!validationCount?'请将采集分区切换为“验证”，另录一段会话，然后同时选中训练和验证数据。':'请同时选中至少一段训练会话。'}`:'已选择训练和独立验证会话；训练会自动准备缺失或过期的观测与 IK。';
-  if(!trainCount||!validationCount)el('cartTrain').disabled=true;
+  const windows=chosen.filter(item=>item.split==='train').reduce((count,item)=>count+Math.max(0,item.frames-25),0);
+  const minimum=c.minimum_train_windows||16;
+  const same=chosen.every(item=>JSON.stringify(item.source)===JSON.stringify(chosen[0]?.source));
+  const supported=c.training_objective==='contact-priority';
+  el('cartTrainingHint').textContent=!supported?'等待接触优先训练服务。':!chosen.length?'选择已保存的训练录制（单段至少 41 帧）；不选验证也可训练并生成整段开环报告。':`已选训练 ${trainCount} 段、验证 ${validationCount} 段 · 训练窗口上限 ${windows} / 至少 ${minimum}。${same?' 自动准备观测和 IK。':' 请选同一手侧、设备和标定。'}`;
+  if(!supported||!trainCount||windows<minimum||!same||!chosen.every(item=>item.complete)||!el('cartEpochs').checkValidity()||!el('cartEpochs').value||!el('cartBatchSize').checkValidity()||!el('cartBatchSize').value)el('cartTrain').disabled=true;
+  if(!validationCount||trainCount||!el('cartModels').value)el('cartEvaluate').disabled=true;
+  const model=models.find(item=>item.id===el('cartModels').value);
+  el('cartSelect').disabled=!!(pending||!model||model.offline_only);
+  el('cartReplayLoad').disabled=!!(pending||!model||model.offline_only||selected().length!==1);
+  renderOpenLoop(running&&job.model?models.find(item=>item.id===job.model)||model:model);
   el('cartLosses').textContent=job.losses||job.sdf_losses?JSON.stringify({losses:job.losses,geometry_losses:job.sdf_losses,validation:job.validation_loss,geometry_validation:job.sdf_validation,metrics:job.metrics,timings:job.timings},null,2):job.result?JSON.stringify(job.result,null,2):'';
   const m=w.cart?.metrics;
   el('cartBufferStatus').textContent=w.cart?.buffering?`等待未来观测 ${w.cart.buffered_frames}/11 帧`:w.cart?.buffer_delay_ms!==undefined?`观测时间 ${w.cart.observation_timestamp_ms.toFixed(1)} ms · 实际缓冲 ${w.cart.buffer_delay_ms.toFixed(1)} ms`:'';
@@ -53,10 +84,10 @@
   if(refreshing)return;refreshing=true;
   try{
    const responses=await Promise.all(['/api/cart/recordings','/api/cart/models'].map(url=>fetch(url,{cache:'no-store'})));
-   const [records,models]=await Promise.all(responses.map(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error||'读取失败');return d.items||[];}));
-   recordings=records;
+   const [records,modelItems]=await Promise.all(responses.map(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error||'读取失败');return d.items||[];}));
+   recordings=records;models=modelItems;
    options(el('cartDatasets'),records,r=>`${r.split==='validation'?'验证':'训练'} · ${r.label||r.id} · ${r.frames}帧 ${r.complete?'已保存':'保存中'}${r.ik?` · IK 已缓存 ${r.ik.valid_frames}/${r.frames}帧`:''}${r.preprocessing?.protocol==='cart_diff_ik_v6'?' · IK／触点观测已准备':' · 需准备观测与 IK'}`);
-   options(el('cartModels'),models,m=>`${m.id} · ${m.experimental?'实验模型 · 尚未通过几何验收':m.status}${m.best_epoch?` · epoch ${m.best_epoch}`:''}`);
+   options(el('cartModels'),models,m=>`${m.id} · ${m.offline_only?'接触优先 · 离线':m.experimental?'实验模型 · 尚未通过几何验收':m.status}${m.best_epoch?` · epoch ${m.best_epoch}`:''}`);
    el('cartRecordings').replaceChildren(...records.map(r=>{const li=document.createElement('li'),a=document.createElement('a');a.href='/api/cart/recording?id='+encodeURIComponent(r.id);a.textContent=`${r.label||r.id} · 接触数据`;li.appendChild(a);if(r.capture_geometry?.status==='completed'){const geometry=document.createElement('a');geometry.href='/api/cart/geometry?id='+encodeURIComponent(r.id);geometry.textContent=' · Wrist 三维点完整记录';li.appendChild(geometry);}if(r.ik){const ik=document.createElement('a');ik.href='/api/cart/ik?id='+encodeURIComponent(r.id);ik.textContent=' · IK 轨迹缓存 NPZ';li.appendChild(ik);}return li;}));lastRefresh=Date.now();render();
   }catch(error){el('cartError').textContent=error.message;}finally{refreshing=false;}
  }
@@ -70,12 +101,13 @@
  el('cartDeleteDatasets').onclick=()=>remove('recordings',selected());
  el('cartDeleteModel').onclick=()=>remove('models',[el('cartModels').value]);
  el('cartDatasets').onchange=el('cartModels').onchange=render;
+ el('cartEpochs').oninput=el('cartBatchSize').oninput=render;
  el('cartSplit').onchange=()=>action('cart_configure',{split:el('cartSplit').value});
  el('cartPreview').onclick=()=>action('cart_preview',{split:el('cartSplit').value});
  el('cartRecordStart').onclick=()=>action('cart_record_start',{split:el('cartSplit').value,label:el('cartLabel').value});
  el('cartRecordStop').onclick=()=>action('cart_record_stop');el('cartRefresh').onclick=refresh;
  el('cartPreprocess').onclick=()=>action('cart_preprocess',{datasets:selected()});
- el('cartTrain').onclick=()=>action('cart_train',{datasets:selected(),epochs:Number(el('cartEpochs').value),architecture:el('cartArchitecture').value||'attention',policy_objective:el('cartObjective').value,batch_size:Number(el('cartBatchSize').value)||0,initial_noise_rad:Number(el('cartInitialNoise').value)});
+ el('cartTrain').onclick=()=>action('cart_train',{datasets:selected(),epochs:Number(el('cartEpochs').value),policy_objective:'contact-priority',batch_size:Number(el('cartBatchSize').value)});
  el('cartCancel').onclick=()=>action('cart_cancel');
  el('cartSelect').onclick=async()=>{const result=await action('cart_model_select',{model:el('cartModels').value});if(result){window.wujiRequestedSolver='cart';el('wujiSolver').value='cart';}};
  el('cartEvaluate').onclick=()=>action('cart_evaluate',{model:el('cartModels').value,datasets:selected()});

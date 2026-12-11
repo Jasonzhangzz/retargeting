@@ -4,7 +4,18 @@ import numpy as np
 from pathlib import Path
 from retarget.baseline.geort.adapter import ROOT
 from .geort_service import GeoRTService,safe_id,write_json
-from .cart_protocol import PROTOCOL,SUPPORTED_RECORDINGS
+from .cart_protocol import CART_MIN_TRAIN_WINDOWS,PROTOCOL,SUPPORTED_RECORDINGS
+
+
+def open_loop_reports(folder):
+    reports={}
+    for label in ('initial','latest'):
+        try:
+            report=json.loads((folder/f'open_loop_{label}.json').read_text())
+            reports[label]=dict(update=report['update'],metrics=report['metrics'])
+        except (OSError,ValueError,KeyError):
+            pass
+    return reports
 
 class CartService:
     def __init__(self,root=None):
@@ -199,6 +210,8 @@ class CartService:
                 if selection.exists():
                     selected=json.loads(selection.read_text())
                     status.update(best_epoch=selected['epoch'],validation_loss=selected['validation_loss'])
+                reports=open_loop_reports(folder)
+                if reports:status.update(open_loop=reports,offline_only=not deployment.exists())
                 items.append(status)
             except (OSError,ValueError):pass
         return items
@@ -207,28 +220,34 @@ class CartService:
         if self._geometry_running():raise ValueError('wrist 几何正在保存，请等待完成')
         if self.job and self.job.poll() is None:raise ValueError('已有 CART 后台任务')
         ids=data.get('datasets',[])
-        if not ids:raise ValueError('请选择 CART 数据')
-        for key in ids:manifest(self.root,key)
+        if not isinstance(ids,list) or not ids or any(not isinstance(key,str) for key in ids) or len(ids)!=len(set(ids)):
+            raise ValueError('请选择不重复的 CART 录制')
+        metadata=[manifest(self.root,key)[1] for key in ids]
         if action=='train':
-            metadata=[manifest(self.root,key)[1] for key in ids]
-            if any(not any(m['split']==split for m in metadata) for split in ('train','validation')):
-                raise ValueError('请选择独立的训练和验证会话；无需指定动作类别')
+            if self.recorder.recording.get('active') or self.recorder.recording.get('saving'):
+                raise ValueError('请先停止并保存当前录制')
+            if any(m['source']!=metadata[0]['source'] for m in metadata):
+                raise ValueError('请选同一手侧、设备和标定的录制')
+            train=[m for m in metadata if m['split']=='train']
+            if not train:raise ValueError('请至少选择一段训练录制；独立验证可选')
+            if sum(max(0,m['frames']-25) for m in train)<CART_MIN_TRAIN_WINDOWS:
+                raise ValueError(f'至少需要 {CART_MIN_TRAIN_WINDOWS} 个有效训练窗口；单段至少 41 帧')
+        options=[]
+        if action=='train':
+            epochs=data.get('epochs',10)
+            if isinstance(epochs,bool) or not isinstance(epochs,int) or not 1<=epochs<=2000:raise ValueError('轮数必须为1–2000')
+            if data.get('policy_objective','contact-priority') not in ('contact-priority','native'):
+                raise ValueError('当前网页支持接触优先训练')
+            micro=data.get('batch_size',64)
+            if type(micro) is not int or not 1<=micro<=512:raise ValueError('micro-batch 必须为 1–512')
+            options+=['--epochs',str(epochs),'--micro-batch',str(micro)]
+            for field in ('wandb_project','wandb_entity','wandb_base_url'):
+                if data.get(field):options+=['--'+field.replace('_','-'),str(data[field])]
+            self.stop_preview()
+        if action=='evaluate':options+=['--model',safe_id(data.get('model'))]
         key=time.strftime('%Y%m%dT%H%M%S',time.gmtime())+'_'+uuid.uuid4().hex[:8]
         folder=self.root/'jobs'/key;folder.mkdir(parents=True)
-        command=[self.python,'-u','-m','moxian_web.cart_cli','--root',str(self.root),action,'--datasets',*ids,'--job-id',key]
-        if action=='train':
-            epochs=data.get('epochs',200)
-            if isinstance(epochs,bool) or not isinstance(epochs,int) or not 1<=epochs<=2000:raise ValueError('轮数必须为1–2000')
-            route=data.get('policy_objective','native')
-            if route!='native':raise ValueError('当前仅支持直接几何训练')
-            micro=data.get('batch_size',512) or 512
-            if isinstance(micro,bool) or not isinstance(micro,int) or micro<=0 or 8192%(2*micro):
-                raise ValueError('每卡 micro-batch 必须整除4096；有效 batch 固定8192')
-            command+=['--epochs',str(epochs),'--micro-batch',str(micro)]
-            for field in ('wandb_project','wandb_entity','wandb_base_url'):
-                if data.get(field):command+=['--'+field.replace('_','-'),str(data[field])]
-            self.stop_preview()
-        if action=='evaluate':command+=['--model',safe_id(data.get('model'))]
+        command=[self.python,'-u','-m','moxian_web.cart_cli','--root',str(self.root),action,'--datasets',*ids,'--job-id',key,*options]
         write_json(folder/'status.json',dict(status='starting',action=action,id=key))
         log=(folder/'process.log').open('a')
         self.job=subprocess.Popen(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,
@@ -285,6 +304,7 @@ class CartService:
         with self.lock:
             preview=dict(self.preview or {});age=(time.monotonic()-self.preview_at)*1000 if self.preview_at else None
         result=dict(protocol=PROTOCOL,split=self.split,
+            training_objective='contact-priority',minimum_train_windows=CART_MIN_TRAIN_WINDOWS,
             recording=self.recorder.snapshot()['recording'],selected_model=self.selected,replay_active=self.replay_active,
             preview_age_ms=age,error=self.error,ready=bool(connected and age is not None and age<3000),
             hull=preview.get('hull'),motion=self.motion,geometric_motion=preview.get('motion'),session_id=self.session_id)
@@ -305,7 +325,12 @@ class CartService:
             except (OSError,ValueError):pass
             model_status=self.root/'models'/self.job_id/'status.json'
             if model_status.exists():
-                try:result['job']={**result.get('job',{}),**json.loads(model_status.read_text())}
+                try:
+                    status=result.get('job',{})
+                    state=json.loads(model_status.read_text())
+                    result['job']={**state,**status}
+                    if status.get('status') in ('starting','running'):
+                        result['job'].update({key:value for key,value in state.items() if key not in ('status','pid')})
                 except (OSError,ValueError):pass
             if self.job and self.job.poll() is not None and result.get('job',{}).get('status') in ('starting','running'):
                 result['job'].update(status='failed',error='后台进程已退出，请查看 process.log')

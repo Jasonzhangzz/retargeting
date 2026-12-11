@@ -21,7 +21,9 @@ def predict_single_step(model,objective,batch,*,step_noise_rad=0.,warmup_steps=1
         q=model.initial_state(torch.stack([torch.as_tensor(w['initial_q'],device=device) for w in batch]))
         previous_command=q
         previous_state=q
+        older_command=None
         for step in range(warmup_steps):
+            older_command=previous_command
             previous_command=model.apply_delta(previous_state,model(previous_state,**inputs(step)))
             previous_state=perturb_rollout_state(model,previous_command,step_noise_rad)
     current=previous_state.detach().requires_grad_()
@@ -31,6 +33,9 @@ def predict_single_step(model,objective,batch,*,step_noise_rad=0.,warmup_steps=1
     previous_rows=[w['rows'][i+warmup_steps] for w,i in zip(batch,offsets)]
     tr=RolloutTrajectory([(predicted,rows,current,None,previous_rows)],batch,commands=[command])
     tr.previous_command=previous_command.detach()
+    if warmup_steps>=2:
+        tr.older_command=older_command.detach()
+        tr.older_rows=[w['rows'][i+warmup_steps-1] for w,i in zip(batch,offsets)]
     tr.input_state=current
     tr.warmup_steps=warmup_steps
     tr.observation_offsets=[i+warmup_steps for i in offsets]

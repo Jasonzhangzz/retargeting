@@ -1,4 +1,6 @@
-# Direct-geometry CART objective
+# Legacy direct-geometry CART objective
+
+This describes `--objective legacy-reach`. See [contact priority](cart_contact_priority.md) for the current default.
 
 For T emitted poses, current loss is:
 
